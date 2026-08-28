@@ -1,0 +1,15 @@
+__pycache__/
+*.pyc
+*.egg-info/
+build/
+dist/
+
+# model weights & outputs
+wan_models
+checkpoints
+outputs/
+videos/
+*.pt
+*.pth
+*.safetensors
+*.mp4

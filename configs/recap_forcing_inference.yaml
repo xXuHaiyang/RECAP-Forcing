@@ -1,0 +1,59 @@
+# ── RECAP-Forcing inference config ──────────────────────────────────────
+# Training-free appearance-indexed memory on a causal AR video model:
+#   - reinforced attention sink (model_kwargs.sink_attn_scale = 5)
+#   - optical-flow novelty memory bank (K = 1,560 slots, indexed-copy KV)
+# Run from the repo root (this file is merged on top of
+# configs/default_config.yaml by inference.py / batch_inference.py).
+
+real_name: Wan2.1-T2V-1.3B
+denoising_step_list:
+- 1000
+- 750
+- 500
+- 250
+warp_denoising_step: true
+ts_schedule: false
+num_train_timestep: 1000
+timestep_shift: 5.0
+guidance_scale: 3.0
+denoising_loss_type: flow
+mixed_precision: true
+seed: 0
+negative_prompt: '色调艳丽，过曝，静态，细节模糊不清，字幕，风格，作品，画作，画面，静止，整体发灰，最差质量，低质量，JPEG压缩残留，丑陋的，残缺的，多余的手指，画得不好的手部，画得不好的脸部，畸形的，毁容的，形态畸形的肢体，手指融合，静止不动的画面，杂乱的背景，三条腿，背景人很多，倒着走'
+image_or_video_shape:
+- 1
+- 21
+- 16
+- 60
+- 104
+gradient_checkpointing: true
+num_frame_per_block: 3
+load_raw_video: false
+
+model_kwargs:
+  timestep_shift: 5.0
+  local_attn_size: 6          # sliding attention window (latent frames)
+  sink_size: 1                # permanent attention sink (latent frames)
+  bank_temporal_rope_mode: zero   # bank keys use temporal RoPE phase 0
+  sink_attn_scale: 5.0        # reinforced sink: pre-softmax +ln(5) bias on sink keys
+  bank_attn_scale: 1.0
+
+# ── Memory bank: optical-flow appearance novelty, indexed-copy KV ───────
+use_memory_bank: true
+memory_bank_capacity: 1560              # K slots (one latent frame's worth of tokens)
+memory_bank_vanilla_kmeans_iters: 20
+memory_bank_vanilla_warm_start: true
+memory_bank_history_device: cpu         # required for minute-long rollouts (gpu OOMs)
+
+memory_bank_index_pick_mode: optical_flow
+
+memory_bank_flow_model: raft_small
+memory_bank_flow_input_resolution: half
+memory_bank_flow_reference_mode: prev_frame
+memory_bank_flow_novelty_reduction: max_pool
+memory_bank_flow_photo_weight: 0.5      # alpha in the novelty score
+memory_bank_flow_iters: 12
+memory_bank_flow_history_device: cpu
+
+memory_bank_flow_cycle_threshold: 2.0   # tau_cyc (px)
+memory_bank_flow_photo_threshold: 0.2   # tau_pho

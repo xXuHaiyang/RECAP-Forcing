@@ -1,0 +1,12 @@
+diffusers==0.31.0
+transformers>=4.49.0
+tokenizers>=0.20.3
+safetensors
+omegaconf
+einops
+numpy
+av==13.1.0
+ftfy
+regex
+Pillow
+tqdm
