@@ -51,16 +51,16 @@ pip install -e .
 | Model | Purpose | Source |
 |---|---|---|
 | Wan2.1-T2V-1.3B | base model (DiT + VAE + T5) | [Wan-AI/Wan2.1-T2V-1.3B](https://huggingface.co/Wan-AI/Wan2.1-T2V-1.3B) |
-| self_forcing_dmd.pt | causal generator | [gdhe17/Self-Forcing](https://huggingface.co/gdhe17/Self-Forcing) |
+| vsink1_ema_600.pt | causal generator (V-sink backbone) | [xuhaiyang3110/RECAP-Forcing](https://huggingface.co/xuhaiyang3110/RECAP-Forcing) |
 
 ```bash
 huggingface-cli download Wan-AI/Wan2.1-T2V-1.3B \
   --local-dir-use-symlinks False --local-dir wan_models/Wan2.1-T2V-1.3B
-huggingface-cli download gdhe17/Self-Forcing checkpoints/self_forcing_dmd.pt --local-dir .
+huggingface-cli download xuhaiyang3110/RECAP-Forcing vsink1_ema_600.pt --local-dir checkpoints/
 ```
 
 > [!NOTE]
-> RECAP-Forcing is applied **entirely at inference time** — the checkpoint above is the ordinary, publicly released Self-Forcing generator. No fine-tuning is involved.
+> RECAP-Forcing is applied **entirely at inference time** — no fine-tuning is involved. The checkpoint above is our own trained baseline, following the Infinite-Forcing recipe (V-sink: `sink_size: 1`, `local_attn_size: 6`).
 
 ## 🚀 Quick Start
 
@@ -69,7 +69,7 @@ Generate a 60-second video (240 latent frames) with RECAP-Forcing:
 ```bash
 python inference.py \
   --config_path configs/recap_forcing_inference.yaml \
-  --checkpoint_path checkpoints/self_forcing_dmd.pt \
+  --checkpoint_path checkpoints/vsink1_ema_600.pt \
   --data_path prompts/demo.txt \
   --output_folder outputs/ \
   --num_output_frames 240
