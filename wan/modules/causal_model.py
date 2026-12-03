@@ -1,3 +1,4 @@
+from utils import timers
 from wan.modules.attention import attention
 from wan.modules.model import (
     WanRMSNorm,
@@ -1125,8 +1126,9 @@ class CausalWanModel(ModelMixin, ConfigMixin):
                 if _pick_mode in ("dino_gallery", "dino_feat_kmeans")
                 else None
             )
-            _block_rgb_lowres = memory_bank.decode_for_flow(
-                _raw_latent_block, target_hw=_decode_hw)
+            with timers.section("bank_decode"):
+                _block_rgb_lowres = memory_bank.decode_for_flow(
+                    _raw_latent_block, target_hw=_decode_hw)
         else:
             _block_rgb_lowres = None
 
@@ -1239,12 +1241,13 @@ class CausalWanModel(ModelMixin, ConfigMixin):
             frame_seqlen = spatial_h * spatial_w
             block_token_count = num_frames_in_block * frame_seqlen
             current_block_id = current_start // block_token_count
-            for layer_i in range(len(self.blocks)):
-                cache = kv_cache[layer_i]
-                le = cache["local_end_index"].item()
-                k_slice = cache["k"][:, le - block_token_count:le].detach().clone()
-                v_slice = cache["v"][:, le - block_token_count:le].detach().clone()
-                memory_bank.record_block_kv(layer_i, current_block_id, k_slice, v_slice)
+            with timers.section("bank_record_kv"):
+                for layer_i in range(len(self.blocks)):
+                    cache = kv_cache[layer_i]
+                    le = cache["local_end_index"].item()
+                    k_slice = cache["k"][:, le - block_token_count:le].detach().clone()
+                    v_slice = cache["v"][:, le - block_token_count:le].detach().clone()
+                    memory_bank.record_block_kv(layer_i, current_block_id, k_slice, v_slice)
 
 
         # Sink-content swap (sink_frame_id > 0). Runs once per
@@ -1298,18 +1301,19 @@ class CausalWanModel(ModelMixin, ConfigMixin):
             # top of _forward_inference (before patch_embedding) so it's the
             # clean x_0's RGB at the picker's input resolution.
             if _block_rgb_lowres is not None:
-                if _pick_mode == "dino_gallery":
-                    memory_bank.compute_block_dino_novelty(
-                        _block_rgb_lowres, spatial_h, spatial_w,
-                    )
-                elif _pick_mode == "dino_feat_kmeans":
-                    memory_bank.compute_block_dino_features(
-                        _block_rgb_lowres, spatial_h, spatial_w,
-                    )
-                else:
-                    memory_bank.compute_block_novelty(
-                        _block_rgb_lowres, spatial_h, spatial_w,
-                    )
+                with timers.section("bank_novelty"):
+                    if _pick_mode == "dino_gallery":
+                        memory_bank.compute_block_dino_novelty(
+                            _block_rgb_lowres, spatial_h, spatial_w,
+                        )
+                    elif _pick_mode == "dino_feat_kmeans":
+                        memory_bank.compute_block_dino_features(
+                            _block_rgb_lowres, spatial_h, spatial_w,
+                        )
+                    else:
+                        memory_bank.compute_block_novelty(
+                            _block_rgb_lowres, spatial_h, spatial_w,
+                        )
 
             for b_idx in range(x.shape[0]):
                 for f_idx in range(num_frames_in_block):
@@ -1323,14 +1327,15 @@ class CausalWanModel(ModelMixin, ConfigMixin):
                     ], dim=-1)  # [N, 3]
                     memory_bank.update(x_source[b_idx, start:end], positions=positions)
 
-            memory_bank.notify_block_end(
-                current_block_id=current_block_id,
-                sink_size=attn0.sink_size,
-                num_frame_per_block=num_frames_in_block,
-                local_attn_size=attn0.local_attn_size,
-                grid_h=spatial_h,
-                grid_w=spatial_w,
-            )
+            with timers.section("bank_notify"):
+                memory_bank.notify_block_end(
+                    current_block_id=current_block_id,
+                    sink_size=attn0.sink_size,
+                    num_frame_per_block=num_frames_in_block,
+                    local_attn_size=attn0.local_attn_size,
+                    grid_h=spatial_h,
+                    grid_w=spatial_w,
+                )
 
         # head
         x = self.head(x, e.unflatten(dim=0, sizes=t.shape).unsqueeze(2))

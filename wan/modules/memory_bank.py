@@ -37,6 +37,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from utils import timers
+
 
 class MemoryBank(nn.Module):
     """Indexed-copy memory bank.
@@ -137,6 +139,12 @@ class MemoryBank(nn.Module):
         flow_camera_min_disp: float = 0.5,
         flow_camera_model: str = "affine",
         flow_persist_gate: int = 0,
+        # ── Where optical_flow keeps candidate K/V ──
+        #   "host": every novelty>0 token's K/V, for the whole rollout, on CPU
+        #           (grows with video length; the release behaviour).
+        #   "gpu":  only the bank's tokens plus candidates still inside the
+        #           exclusion window, on GPU (bounded by K + window tokens).
+        candidate_store: str = "host",
         dino_model_name: str | None = None,
         dino_input_resolution: tuple[int, int] | list[int] = (420, 728),
         dino_match_threshold: float = 0.6,
@@ -171,6 +179,13 @@ class MemoryBank(nn.Module):
         # incrementally with stable slots. Other modes keep the full-history
         # path unchanged.
         self._sparse_hist = (index_pick_mode == "optical_flow")
+        assert candidate_store in ("host", "gpu"), \
+            f"candidate_store must be 'host' or 'gpu', got {candidate_store!r}"
+        assert candidate_store == "host" or self._sparse_hist, \
+            "candidate_store='gpu' needs index_pick_mode optical_flow"
+        self.candidate_store = candidate_store
+        self._pool: dict[str, torch.Tensor] | None = None
+        self._n_active = 0
 
         # Optical-flow knobs — only consulted in "optical_flow" mode.
         self.flow_model_name = flow_model_name
@@ -338,6 +353,8 @@ class MemoryBank(nn.Module):
 
     @property
     def num_active(self) -> int:
+        if self.candidate_store == "gpu":
+            return self._n_active
         if self.bank_usage is None:
             return 0
         return int((self.bank_usage > 0).sum().item())
@@ -378,6 +395,8 @@ class MemoryBank(nn.Module):
         self._cand_k: dict[int, torch.Tensor] = {}
         self._cand_v: dict[int, torch.Tensor] = {}
         self._cand_off: dict[int, torch.Tensor] = {}
+        self._pool = None
+        self._n_active = 0
         self._vanilla_initialized = False
 
     @torch.no_grad()
@@ -420,6 +439,8 @@ class MemoryBank(nn.Module):
         """
         if self.bank is None:
             raise RuntimeError("Bank not initialized. Call reset() first.")
+        if self.candidate_store == "gpu":
+            return  # positions come from the candidate pool; content rows are unused
         # Route to bank_history_device so long videos don't accumulate
         # ~MB-per-block on GPU. KMeans pulls a single GPU copy back inside
         # notify_block_end after exclusion-filter shrinks the pool.
@@ -427,10 +448,12 @@ class MemoryBank(nn.Module):
             torch.device("cpu") if self.bank_history_device == "cpu"
             else tokens.device
         )
+        # Device-to-host copies are blocking throughout: a non_blocking D2H returns before the
+        # data lands, and these buffers are read on the CPU right away.
         self._token_buffer.append(
-            tokens.detach().to(buf_device, non_blocking=True))
+            tokens.detach().to(buf_device, non_blocking=buf_device.type == "cuda"))
         self._pos_buffer.append(
-            positions.detach().to(buf_device, non_blocking=True))
+            positions.detach().to(buf_device, non_blocking=buf_device.type == "cuda"))
 
     @torch.no_grad()
     def record_block_kv(
@@ -491,8 +514,8 @@ class MemoryBank(nn.Module):
             torch.device("cpu") if self.bank_history_device == "cpu"
             else k_slice.device
         )
-        k_store = k_slice.detach().to(hist_device, non_blocking=True)
-        v_store = v_slice.detach().to(hist_device, non_blocking=True)
+        k_store = k_slice.detach().to(hist_device, non_blocking=hist_device.type == "cuda")
+        v_store = v_slice.detach().to(hist_device, non_blocking=hist_device.type == "cuda")
 
         # block_id should land at index block_id in _history_k[layer_idx];
         # block_ids arrive monotonically increasing within a rollout.
@@ -530,6 +553,13 @@ class MemoryBank(nn.Module):
         # compact CPU store. Must run before the early returns below: a later
         # block may pick a token from this block even if this block picks
         # nothing itself.
+        if self.candidate_store == "gpu":
+            with timers.section("bank_commit"):
+                self._pool_commit(current_block_id, num_frame_per_block, grid_h * grid_w, grid_w)
+            with timers.section("bank_select"):
+                self._pool_select(current_block_id, sink_size, num_frame_per_block, local_attn_size)
+            return
+
         if self._sparse_hist:
             self._commit_pending_history(
                 current_block_id, num_frame_per_block, grid_h * grid_w)
@@ -856,6 +886,10 @@ class MemoryBank(nn.Module):
         index_select and offloaded in one D2H."""
         if self._pending_k is None:
             return
+        with timers.section("bank_commit"):
+            self._commit_pending_history_impl(block_id, num_frame_per_block, frame_seqlen)
+
+    def _commit_pending_history_impl(self, block_id, num_frame_per_block, frame_seqlen):
         # Current block's per-token novelty = the last nfpb frame-maps
         # appended to _novelty_buffer, in the same (b, f) order as update().
         nov = torch.cat(self._novelty_buffer[-num_frame_per_block:], dim=0)  # [nfpb*fseq] cpu
@@ -945,6 +979,70 @@ class MemoryBank(nn.Module):
 
 
     @torch.no_grad()
+    def _pool_commit(self, block_id, num_frame_per_block, frame_seqlen, grid_w):
+        """Append the just-finished block's novelty>0 tokens (position, frozen score, per-layer
+        K/V) to the on-GPU candidate pool, then drop the consumed novelty entries."""
+        if self._pending_k is None:
+            return
+        assert self._pending_k.shape[1] == 1, "candidate_store='gpu' needs batch size 1"
+        nov = torch.cat(self._novelty_buffer[-num_frame_per_block:], dim=0)  # cpu [nfpb * fseq]
+        self._novelty_buffer.clear()
+        off = (nov > 0).nonzero(as_tuple=True)[0]
+        if off.numel() == 0:
+            return
+        dev = self._pending_k.device
+        off_g = off.to(dev)
+        t = block_id * num_frame_per_block + off_g // frame_seqlen
+        r = off_g % frame_seqlen
+        new = {
+            "pos": torch.stack([t, r // grid_w, r % grid_w], dim=1),
+            "score": nov[off].to(dev, dtype=torch.float32),
+            "k": self._pending_k.index_select(2, off_g),
+            "v": self._pending_v.index_select(2, off_g),
+        }
+        if self._pool is None:
+            self._pool = new
+        else:
+            self._pool = {name: torch.cat([self._pool[name], new[name]], dim=2 if name in ("k", "v") else 0)
+                          for name in new}
+
+    @torch.no_grad()
+    def _pool_select(self, current_block_id, sink_size, num_frame_per_block, local_attn_size):
+        """Bank = top-K eligible pool tokens by frozen score (ties: earliest token), laid out
+        compactly in (t, h, w) order. Then prune the pool to the bank plus the tokens that are
+        not eligible yet: the eligible pool only grows and scores are frozen, so the K-th best
+        score never decreases and an eligible token outside the top-K can never enter later."""
+        pool = self._pool
+        if pool is None:
+            self._n_active = 0
+            self.bank_usage.zero_()
+            return
+        t = pool["pos"][:, 0]
+        next_current_first = (current_block_id + 1) * num_frame_per_block
+        recent_count = local_attn_size - sink_size - num_frame_per_block
+        waiting = torch.zeros_like(t, dtype=torch.bool)  # inside the recent window: eligible later
+        if recent_count > 0:
+            waiting = (t >= next_current_first - recent_count) & (t < next_current_first)
+        eligible = (t >= sink_size) & ~waiting
+        score = torch.where(eligible, pool["score"], torch.full_like(pool["score"], float("-inf")))
+        n = min(self.capacity, int(eligible.sum()))
+        # Pool order is insertion order = (t, h, w) ascending, so a stable descending sort gives
+        # ties to the earliest token; sorting the picks restores (t, h, w) order.
+        picks = torch.sort(score, descending=True, stable=True).indices[:n].sort().values
+        self._n_active = n
+        self.bank_usage.zero_()
+        if n:
+            self.bank_k[:, :, :n] = pool["k"][:, :, picks]
+            self.bank_v[:, :, :n] = pool["v"][:, :, picks]
+            self.bank_pos[:n] = pool["pos"][picks]
+            self.bank_usage[:n] = 1.0
+        keep = waiting.clone()
+        keep[picks] = True
+        idx = keep.nonzero(as_tuple=True)[0]
+        self._pool = {name: (val.index_select(2, idx) if name in ("k", "v") else val[idx])
+                      for name, val in pool.items()}
+
+    @torch.no_grad()
     def _gather_content(self, filtered_idx, keep, frame_seqlen):
         """Gather patch-embed content rows for a few filtered-pool indices
         straight from the per-frame token buffer, avoiding a full-pool cat.
@@ -966,6 +1064,10 @@ class MemoryBank(nn.Module):
         from the compact per-block candidate store into the live bank. One
         index_select + one H2D + one index_copy per source block, batched
         across all layers."""
+        with timers.section("bank_refill"):
+            self._refill_from_cand_impl(slots, pos, grid_w, frame_seqlen, num_frame_per_block)
+
+    def _refill_from_cand_impl(self, slots, pos, grid_w, frame_seqlen, num_frame_per_block):
         blk = pos[:, 0] // num_frame_per_block
         fib = pos[:, 0] % num_frame_per_block
         off = fib * frame_seqlen + pos[:, 1] * grid_w + pos[:, 2]  # within-block offset
@@ -982,8 +1084,11 @@ class MemoryBank(nn.Module):
             assert torch.equal(cand_off[col], want), (
                 "optical_flow refill: a picked position is missing from the "
                 "candidate store — novelty>0 invariant violated.")
-            k_pick = ck.index_select(2, col).to(kv_device, non_blocking=True).to(kv_dtype)
-            v_pick = self._cand_v[b].index_select(2, col).to(kv_device, non_blocking=True).to(kv_dtype)
+            # Advanced indexing, not index_select: on CPU, index_select along a middle dim of
+            # this small-inner-block layout scales badly with intra-op threads (~25x slower at 88).
+            k_pick = ck[:, :, col].to(kv_device, non_blocking=True).to(kv_dtype)
+            v_pick = self._cand_v[b][:, :, col].to(kv_device, non_blocking=True).to(kv_dtype)
+
             tgt = slots[sel].to(kv_device)
             self.bank_k.index_copy_(2, tgt, k_pick)
             self.bank_v.index_copy_(2, tgt, v_pick)
@@ -1211,11 +1316,11 @@ class MemoryBank(nn.Module):
                         novelty_patch = (novelty_patch > 0).to(
                             novelty_patch.dtype) * torch.rand_like(novelty_patch)
                     self._fnf_map[b] = fnf_curr.to(
-                        prev_device, non_blocking=True
+                        prev_device, non_blocking=prev_device.type == "cuda"
                     )
                 self._novelty_buffer.append(novelty_patch.detach().cpu())
                 self._prev_frame_rgb[b] = cur.detach().to(
-                    prev_device, non_blocking=True
+                    prev_device, non_blocking=prev_device.type == "cuda"
                 )
                 self._frame_count[b] += 1
 
@@ -1708,6 +1813,13 @@ class MemoryBank(nn.Module):
         ``batch_size`` arg kept for signature compat; ignored — bank_k
         already carries the batch dim from record_block_kv.
         """
+        if self.candidate_store == "gpu":
+            n = self._n_active
+            if self.bank is None or self.bank_k is None or n == 0:
+                return None, None, None
+            # The bank is compact: active slots are [0, n) in (t, h, w) order.
+            return (self.bank_k[layer_idx][:, :n], self.bank_v[layer_idx][:, :n],
+                    self.bank_pos[:n].clone())
         if self.bank is None or self.bank_k is None or self.num_active == 0:
             return None, None, None
         # Cross-device lookup: bank_k may be on CPU (offload mode) while

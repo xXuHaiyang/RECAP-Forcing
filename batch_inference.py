@@ -1,10 +1,15 @@
 import argparse
+import json
+import resource
 import time
 import torch
 import torch.multiprocessing as mp
 import os
 from omegaconf import OmegaConf
-from torchvision.io import write_video
+import subprocess
+from concurrent.futures import ThreadPoolExecutor
+
+import imageio_ffmpeg
 from einops import rearrange
 
 
@@ -16,6 +21,7 @@ def _fmt_eta(seconds: float) -> str:
 
 from pipeline import CausalDiffusionInferencePipeline, CausalInferencePipeline
 from utils.misc import set_seed
+from utils import timers
 from demo_utils.memory import get_cuda_free_memory_gb, DynamicSwapInstaller
 
 
@@ -29,11 +35,30 @@ def make_filename(line_idx, prompt, sample_idx):
     return f"line{line_idx}_{stem}-{sample_idx}.mp4"
 
 
+def write_mp4(frames, output_path, fps=16):
+    """uint8 frames [T, H, W, 3] -> output_path, H.264 with x264's defaults (preset medium, CRF 23,
+    yuv420p) as torchvision's write_video, but byte-deterministic: bitexact muxing, no metadata,
+    a fixed thread count (x264's output depends on it). Written to a temp name then renamed, so a
+    worker killed mid-write never leaves a truncated .mp4 that resume would count as done."""
+    t, h, w, _ = frames.shape
+    tmp_path = output_path + f".tmp{os.getpid()}.mp4"
+    subprocess.run(
+        [imageio_ffmpeg.get_ffmpeg_exe(), "-y", "-v", "error", "-f", "rawvideo", "-pix_fmt", "rgb24",
+         "-s", f"{w}x{h}", "-r", str(fps), "-i", "-", "-c:v", "libx264", "-preset", "medium", "-crf", "23",
+         "-pix_fmt", "yuv420p", "-threads", "8", "-map_metadata", "-1", "-fflags", "+bitexact",
+         "-flags:v", "+bitexact", tmp_path],
+        input=frames.tobytes(), check=True)
+    os.replace(tmp_path, output_path)
+
+
 def worker(gpu_id, task_queue, args, done_counter, total_tasks, start_time):
     """Each worker loads the model onto one GPU and pulls tasks from a shared queue."""
     device = torch.device(f"cuda:{gpu_id}")
     torch.cuda.set_device(device)
     torch.set_grad_enabled(False)
+    # One intra-op thread pool per worker over a shared host: torch's default (all cores per
+    # process) oversubscribes the CPU and stalls the bank's small CPU gathers.
+    torch.set_num_threads(args.cpu_threads or max(1, min(8, (os.cpu_count() or 1) // args.num_gpus)))
 
     free_mem = get_cuda_free_memory_gb(device)
     print(f"[GPU {gpu_id}] Free VRAM: {free_mem:.1f} GB")
@@ -85,6 +110,10 @@ def worker(gpu_id, task_queue, args, done_counter, total_tasks, start_time):
     pipeline.vae.to(device=device)
 
     print(f"[GPU {gpu_id}] Model loaded, processing tasks...")
+    # Encode each finished video in the background while the next one generates; at most one
+    # video is in flight.
+    writer = ThreadPoolExecutor(max_workers=1)
+    pending_write = None
 
     # ---- consume tasks from the shared queue ----
     while True:
@@ -102,6 +131,9 @@ def worker(gpu_id, task_queue, args, done_counter, total_tasks, start_time):
             device=device, dtype=torch.bfloat16,
         )
 
+        timers.reset()
+        cpu0 = resource.getrusage(resource.RUSAGE_SELF)
+        t_gen = time.perf_counter()
         video, latents = pipeline.inference(
             noise=sampled_noise,
             text_prompts=[prompt],
@@ -110,17 +142,31 @@ def worker(gpu_id, task_queue, args, done_counter, total_tasks, start_time):
             low_memory=low_memory,
         )
 
-        video_out = 255.0 * rearrange(video, 'b t c h w -> b t h w c').cpu()
+        gen_seconds = time.perf_counter() - t_gen
+        with timers.section("to_uint8"):
+            # truncating float -> uint8, as torchvision's write_video
+            video_out = (255.0 * rearrange(video, 'b t c h w -> b t h w c')).to(torch.uint8).cpu().numpy()
         pipeline.vae.model.clear_cache()
 
         filename = make_filename(line_idx, prompt, sample_idx)
         output_path = os.path.join(args.output_folder, filename)
-        # write to a temp name then atomically rename: a worker killed mid-write
-        # (allocation expiry) must not leave a truncated .mp4 that resume counts as done
-        tmp_path = output_path + f".tmp{os.getpid()}.mp4"
-        write_video(tmp_path, video_out[0], fps=16)
-        os.replace(tmp_path, output_path)
-
+        with timers.section("write_wait"):  # the previous video's encode, if still running
+            if pending_write is not None:
+                pending_write.result()
+        pending_write = writer.submit(write_mp4, video_out[0], output_path)
+        if timers.ENABLED:  # profiling: per-section wall time, process CPU time, latents for identity checks
+            cpu1 = resource.getrusage(resource.RUSAGE_SELF)
+            with open(output_path[:-4] + ".timers.json", "w") as f:
+                json.dump({
+                    "generate_seconds": round(gen_seconds, 2),
+                    "video_seconds": round(time.perf_counter() - t_gen, 2),
+                    "process_cpu_seconds": round(cpu1.ru_utime + cpu1.ru_stime - cpu0.ru_utime - cpu0.ru_stime, 1),
+                    "torch_threads": torch.get_num_threads(),
+                    "max_rss_gb": round(cpu1.ru_maxrss / 2**20, 2),  # ru_maxrss is KiB on Linux
+                    "max_gpu_mem_gb": round(torch.cuda.max_memory_allocated(device) / 2**30, 2),
+                    "sections": timers.snapshot(),
+                }, f, indent=1)
+            torch.save(latents.cpu(), output_path[:-4] + ".latents.pt")
         with done_counter.get_lock():
             done_counter.value += 1
             count = done_counter.value
@@ -138,6 +184,9 @@ def worker(gpu_id, task_queue, args, done_counter, total_tasks, start_time):
         del video, latents, video_out, sampled_noise
         torch.cuda.empty_cache()
 
+    if pending_write is not None:
+        pending_write.result()
+    writer.shutdown()
     print(f"[GPU {gpu_id}] Finished.")
 
 
@@ -155,6 +204,8 @@ def main():
                         help="Number of samples per prompt")
     parser.add_argument("--num_gpus", type=int, default=8)
     parser.add_argument("--base_seed", type=int, default=0)
+    parser.add_argument("--cpu_threads", type=int, default=0,
+                        help="torch intra-op CPU threads per worker; 0 = min(8, cores / num_gpus)")
     args = parser.parse_args()
 
     # ---- output directory: VBench_Long_Dynamic_Degree/{model_name} ----

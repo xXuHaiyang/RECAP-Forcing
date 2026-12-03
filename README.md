@@ -91,7 +91,10 @@ The release config is [`configs/recap_forcing_inference.yaml`](configs/recap_for
 | `memory_bank_index_pick_mode` | `optical_flow` | RAFT-based appearance novelty selects which patches enter the bank |
 | `model_kwargs.sink_size` | `1` | Number of persistent sink frames |
 | `model_kwargs.local_attn_size` | `6` | Sliding attention window, in latent frames |
-| `memory_bank_history_device` | `cpu` | Keep the novel-token history on CPU (required for 240-frame generation) |
+| `memory_bank_history_device` | `cpu` | Keep the novel-token history on CPU (required for 240-frame generation with `candidate_store: host`) |
+| `memory_bank_candidate_store` | `gpu` | Keep only the bank's tokens and the not-yet-eligible candidates, on GPU (bounded memory, no host↔device copies; admits the same tokens as `host`, the release behaviour that keeps every candidate of the rollout on CPU) |
+
+**Batch generation.** `batch_inference.py` seeds each (prompt, sample) independently, so outputs do not depend on how tasks are split across GPUs, and writes byte-deterministic mp4s. `RECAP_TIMERS=1` adds per-video section timers, CPU time, peak memory and the latents next to each video.
 
 **Ablations.** Disable the novelty bank with `use_memory_bank: false`; disable the sink reinforcement with `sink_attn_scale: 1.0` (or `--sink_attn_scale 1.0` on the command line, which overrides the config).
 

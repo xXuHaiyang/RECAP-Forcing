@@ -1,6 +1,8 @@
 from typing import List, Optional
 import torch
 
+from utils import timers
+
 from utils.wan_wrapper import WanDiffusionWrapper, WanTextEncoder, WanVAEWrapper
 from wan.modules.memory_bank import MemoryBank
 
@@ -80,6 +82,7 @@ class CausalInferencePipeline(torch.nn.Module):
                 flow_camera_min_disp=getattr(args, "memory_bank_flow_camera_min_disp", 0.5),
                 flow_camera_model=getattr(args, "memory_bank_flow_camera_model", "affine"),
                 flow_persist_gate=getattr(args, "memory_bank_flow_persist_gate", 0),
+                candidate_store=getattr(args, "memory_bank_candidate_store", "host"),
                 dino_model_name=getattr(args, "memory_bank_dino_model", None),
                 dino_input_resolution=getattr(args, "memory_bank_dino_input_resolution", (420, 728)),
                 dino_match_threshold=getattr(args, "memory_bank_dino_match_threshold", 0.6),
@@ -141,9 +144,10 @@ class CausalInferencePipeline(torch.nn.Module):
             num_blocks = (num_frames - 1) // self.num_frame_per_block
         num_input_frames = initial_latent.shape[1] if initial_latent is not None else 0
         num_output_frames = num_frames + num_input_frames  # add the initial latent frames
-        conditional_dict = self.text_encoder(
-            text_prompts=text_prompts
-        )
+        with timers.section("text_encoder"):
+            conditional_dict = self.text_encoder(
+                text_prompts=text_prompts
+            )
 
         if low_memory:
             gpu_memory_preservation = get_cuda_free_memory_gb(gpu) + 5
@@ -254,6 +258,8 @@ class CausalInferencePipeline(torch.nn.Module):
                 :, current_start_frame - num_input_frames:current_start_frame + current_num_frames - num_input_frames]
 
             # Step 3.1: Spatial denoising loop
+            denoise_timer = timers.section("denoise")
+            denoise_timer.__enter__()
             for index, current_timestep in enumerate(self.denoising_step_list):
                 # print(f"current_timestep: {current_timestep}")
                 # set current timestep
@@ -291,22 +297,25 @@ class CausalInferencePipeline(torch.nn.Module):
                         memory_bank=self.memory_bank,
                     )
 
+            denoise_timer.__exit__(None, None, None)
+
             # Step 3.2: record the model's output
             output[:, current_start_frame:current_start_frame + current_num_frames] = denoised_pred
 
             # Step 3.3: rerun with timestep zero to update KV cache using clean context
             # Also update memory bank with clean hidden states
             context_timestep = torch.ones_like(timestep) * self.args.context_noise
-            self.generator(
-                noisy_image_or_video=denoised_pred,
-                conditional_dict=conditional_dict,
-                timestep=context_timestep,
-                kv_cache=self.kv_cache1,
-                crossattn_cache=self.crossattn_cache,
-                current_start=current_start_frame * self.frame_seq_length,
-                memory_bank=self.memory_bank,
-                update_memory_bank=True,
-            )
+            with timers.section("context_rerun"):
+                self.generator(
+                    noisy_image_or_video=denoised_pred,
+                    conditional_dict=conditional_dict,
+                    timestep=context_timestep,
+                    kv_cache=self.kv_cache1,
+                    crossattn_cache=self.crossattn_cache,
+                    current_start=current_start_frame * self.frame_seq_length,
+                    memory_bank=self.memory_bank,
+                    update_memory_bank=True,
+                )
 
             if profile:
                 block_end.record()
@@ -331,26 +340,27 @@ class CausalInferencePipeline(torch.nn.Module):
         # artefacts at very small chunks; chunk_frames=30 (~7.5s) is a
         # conservative default. Set vae_decode_chunk_frames<=0 to disable.
         chunk = int(getattr(self.args, "vae_decode_chunk_frames", 30))
-        if chunk <= 0 or output.shape[1] <= chunk:
-            video = self.vae.decode_to_pixel(output, use_cache=False)
-            video = (video * 0.5 + 0.5).clamp(0, 1)
-        else:
-            parts = []
-            for s in range(0, output.shape[1], chunk):
-                part = self.vae.decode_to_pixel(
-                    output[:, s:s + chunk], use_cache=False)
-                # Normalize each chunk while it is still small on GPU, then
-                # offload to CPU. Never re-materialize the full-length pixel
-                # video on GPU: at 5 min (~4800 pixel frames) that is ~21 GB
-                # and OOMs an 80 GB card even though each chunk fits easily.
-                # Elementwise normalize commutes with the temporal cat, so the
-                # result is identical to decoding + normalizing all at once.
-                part = (part * 0.5 + 0.5).clamp(0, 1)
-                parts.append(part.cpu())
-                del part
-                torch.cuda.empty_cache()
-            video = torch.cat(parts, dim=1)          # assembled on CPU
-            del parts
+        with timers.section("vae_decode_final"):
+            if chunk <= 0 or output.shape[1] <= chunk:
+                video = self.vae.decode_to_pixel(output, use_cache=False)
+                video = (video * 0.5 + 0.5).clamp(0, 1)
+            else:
+                parts = []
+                for s in range(0, output.shape[1], chunk):
+                    part = self.vae.decode_to_pixel(
+                        output[:, s:s + chunk], use_cache=False)
+                    # Normalize each chunk while it is still small on GPU, then
+                    # offload to CPU. Never re-materialize the full-length pixel
+                    # video on GPU: at 5 min (~4800 pixel frames) that is ~21 GB
+                    # and OOMs an 80 GB card even though each chunk fits easily.
+                    # Elementwise normalize commutes with the temporal cat, so the
+                    # result is identical to decoding + normalizing all at once.
+                    part = (part * 0.5 + 0.5).clamp(0, 1)
+                    parts.append(part.cpu())
+                    del part
+                    torch.cuda.empty_cache()
+                video = torch.cat(parts, dim=1)          # assembled on CPU
+                del parts
 
         if profile:
             # End VAE timing and synchronize CUDA

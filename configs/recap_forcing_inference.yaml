@@ -57,3 +57,7 @@ memory_bank_flow_history_device: cpu
 
 memory_bank_flow_cycle_threshold: 2.0   # tau_cyc (px)
 memory_bank_flow_photo_threshold: 0.2   # tau_pho
+# Candidate K/V for the bank: "gpu" keeps only the bank's tokens plus those still in the
+# exclusion window, on GPU (same admitted set as the release "host" store, which keeps
+# every novelty>0 token of the rollout on CPU). tests/test_bank_candidate_store.py checks it.
+memory_bank_candidate_store: gpu

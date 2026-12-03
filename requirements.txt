@@ -1,7 +1,8 @@
 diffusers==0.31.0
-transformers>=4.49.0
+transformers>=4.49.0,<5  # tested with 4.49.0; 5.x is untested with diffusers 0.31
 tokenizers>=0.20.3
-safetensors
+huggingface_hub<1.0  # tested with 0.29.3
+safetensors<0.6  # tested with 0.5.3; with 0.8, diffusers 0.31 fails on safetensors.torch
 omegaconf
 einops
 numpy
@@ -10,3 +11,4 @@ ftfy
 regex
 Pillow
 tqdm
+imageio-ffmpeg  # deterministic mp4 encoding in batch_inference.py
