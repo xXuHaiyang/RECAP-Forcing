@@ -9,6 +9,33 @@ from wan.modules.memory_bank import MemoryBank
 from demo_utils.memory import gpu, get_cuda_free_memory_gb, DynamicSwapInstaller, move_model_to_device_with_memory_preservation
 
 
+def decode_video(vae, latents, chunk):
+    """Latents [B, T, C, h, w] -> pixel video [B, 1 + 4 (T - 1), 3, H, W] in [0, 1], on CPU.
+
+    Wan's VAE is causal: each latent frame is decoded with a cache of the previous ones, so a
+    decode restarted mid-video treats its first latent as an image (1 pixel frame instead of 4)
+    and cuts temporal context, a visible jump. The decode runs `chunk` latent frames at a time
+    (GPU memory bounded by a chunk; the full-length video is only assembled on CPU) with the
+    cache carried across chunks: the output equals one decode of the whole video.
+    chunk <= 0 decodes all frames in one call.
+    """
+    chunk = chunk if chunk > 0 else latents.shape[1]
+    videos = []
+    for b in range(latents.shape[0]):  # the cached decode runs one sample at a time
+        vae.model.clear_cache()
+        parts = []
+        try:
+            for s in range(0, latents.shape[1], chunk):
+                part = vae.decode_to_pixel(latents[b:b + 1, s:s + chunk], use_cache=True)
+                parts.append((part * 0.5 + 0.5).clamp(0, 1).cpu())
+                del part
+                torch.cuda.empty_cache()
+        finally:
+            vae.model.clear_cache()
+        videos.append(torch.cat(parts, dim=1))
+    return torch.cat(videos, dim=0)
+
+
 class CausalInferencePipeline(torch.nn.Module):
     def __init__(
             self,
@@ -335,32 +362,8 @@ class CausalInferencePipeline(torch.nn.Module):
             vae_start.record()
 
         # Step 4: Decode the output
-        # Chunked VAE decode to avoid OOM on long videos. Wan2.1 VAE is 3D
-        # so chunking on the temporal axis can introduce mild boundary
-        # artefacts at very small chunks; chunk_frames=30 (~7.5s) is a
-        # conservative default. Set vae_decode_chunk_frames<=0 to disable.
-        chunk = int(getattr(self.args, "vae_decode_chunk_frames", 30))
         with timers.section("vae_decode_final"):
-            if chunk <= 0 or output.shape[1] <= chunk:
-                video = self.vae.decode_to_pixel(output, use_cache=False)
-                video = (video * 0.5 + 0.5).clamp(0, 1)
-            else:
-                parts = []
-                for s in range(0, output.shape[1], chunk):
-                    part = self.vae.decode_to_pixel(
-                        output[:, s:s + chunk], use_cache=False)
-                    # Normalize each chunk while it is still small on GPU, then
-                    # offload to CPU. Never re-materialize the full-length pixel
-                    # video on GPU: at 5 min (~4800 pixel frames) that is ~21 GB
-                    # and OOMs an 80 GB card even though each chunk fits easily.
-                    # Elementwise normalize commutes with the temporal cat, so the
-                    # result is identical to decoding + normalizing all at once.
-                    part = (part * 0.5 + 0.5).clamp(0, 1)
-                    parts.append(part.cpu())
-                    del part
-                    torch.cuda.empty_cache()
-                video = torch.cat(parts, dim=1)          # assembled on CPU
-                del parts
+            video = decode_video(self.vae, output, int(getattr(self.args, "vae_decode_chunk_frames", 30)))
 
         if profile:
             # End VAE timing and synchronize CUDA
@@ -603,21 +606,8 @@ class CausalInferencePipeline(torch.nn.Module):
         vae_dtype = next(self.vae.parameters()).dtype
         self.vae.float()
         output = output.float()
-        chunk = int(getattr(self.args, "vae_decode_chunk_frames", 30))
         try:
-            if chunk <= 0 or output.shape[1] <= chunk:
-                video = self.vae.decode_to_pixel(output, use_cache=False)
-                video = (video * 0.5 + 0.5).clamp(0, 1)
-            else:
-                parts = []
-                for s in range(0, output.shape[1], chunk):
-                    part = self.vae.decode_to_pixel(output[:, s:s + chunk], use_cache=False)
-                    part = (part * 0.5 + 0.5).clamp(0, 1)
-                    parts.append(part.cpu())
-                    del part
-                    torch.cuda.empty_cache()
-                video = torch.cat(parts, dim=1)
-                del parts
+            video = decode_video(self.vae, output, int(getattr(self.args, "vae_decode_chunk_frames", 30)))
         finally:
             self.vae.to(dtype=vae_dtype)
         video = torch.nan_to_num(video, nan=0.0, posinf=1.0, neginf=0.0)
